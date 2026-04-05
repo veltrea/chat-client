@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Chat Client</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; -webkit-user-select: text; user-select: text; }
+:root { --bg: #1e1e1e; --panel: #252526; --border: #3c3c3c; --text: #ccc; --dim: #888; --green: #4ec9b0; --blue: #569cd6; --yellow: #dcdcaa; --red: #f44747; --mono: 'Cascadia Code','Fira Code','SF Mono',Consolas,monospace; }
+body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 14px; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+
+.header { background: var(--panel); border-bottom: 1px solid var(--border); padding: 10px 16px; flex-shrink: 0; display: flex; flex-direction: column; gap: 6px; }
+.header .row { display: flex; align-items: center; gap: 8px; }
+.header label { font-size: 12px; color: var(--dim); min-width: 60px; }
+.header input { background: #1a1a1a; border: 1px solid var(--border); color: var(--text); padding: 5px 8px; border-radius: 4px; font-size: 12px; font-family: var(--mono); flex: 1; }
+.header select { background: #1a1a1a; border: 1px solid var(--border); color: var(--text); padding: 5px 8px; border-radius: 4px; font-size: 12px; font-family: var(--mono); flex: 1; cursor: pointer; -webkit-appearance: menulist; }
+.header button { font-size: 11px; padding: 5px 12px; background: #333; border: 1px solid #555; color: #ccc; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+.header button:hover { background: #444; }
+.header .status { font-size: 11px; font-family: var(--mono); color: var(--green); margin-left: auto; }
+
+.messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.msg { max-width: 85%; padding: 10px 14px; border-radius: 8px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.msg.user { align-self: flex-end; background: #264f78; border-radius: 8px 8px 2px 8px; }
+.msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); border-radius: 8px 8px 8px 2px; font-family: var(--mono); font-size: 13px; }
+.msg .meta { font-size: 10px; color: var(--dim); margin-top: 6px; border-top: 1px solid var(--border); padding-top: 4px; font-family: var(--mono); }
+.msg.system { align-self: center; background: transparent; color: var(--dim); font-size: 12px; padding: 4px; }
+.msg.error { align-self: stretch; background: #3a1a1a; color: var(--red); font-size: 12px; border: 1px solid #5a2a2a; border-radius: 4px; }
+
+.input-bar { background: var(--panel); border-top: 1px solid var(--border); padding: 10px 16px; display: flex; gap: 8px; flex-shrink: 0; }
+.input-bar textarea { flex: 1; background: #1a1a1a; border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 6px; font-size: 14px; font-family: inherit; resize: none; min-height: 38px; max-height: 120px; line-height: 1.4; }
+.input-bar textarea:focus { outline: none; border-color: var(--blue); }
+.input-bar button { background: #0e639c; color: #fff; border: none; padding: 8px 20px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
+.input-bar button:hover { background: #1177bb; }
+.input-bar button:disabled { background: #3c3c3c; color: #666; cursor: default; }
+.input-bar button.stop { background: #a33; }
+.input-bar button.stop:hover { background: #c44; }
+</style>
+</head>
+<body>
+<!-- wry/WebKit macOS keyboard fix: ensure all editable elements can receive input -->
+<script>
+document.addEventListener('keydown', function(e) {
+  var tag = e.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) {
+    // Let the event through for editable elements
+    return;
+  }
+}, true);
+</script>
+<div class="header">
+  <div class="row">
+    <label>Endpoint</label>
+    <input id="endpoint" value="{{ENDPOINT}}">
+    <button onclick="fetchModels()">Refresh</button>
+    <button onclick="clearChat()">Clear</button>
+    <span class="status" id="status">-</span>
+  </div>
+  <div class="row">
+    <label>Model</label>
+    <select id="model"><option value="">-- press Refresh --</option></select>
+  </div>
+</div>
+<div class="messages" id="messages"></div>
+<div class="input-bar">
+  <textarea id="input" rows="1" placeholder="Enter で送信 / Shift+Enter で改行"></textarea>
+  <button id="sendBtn" onclick="send()">Send</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const $msgs=$('messages'),$input=$('input'),$status=$('status'),$sendBtn=$('sendBtn'),$model=$('model');
+let history=[],generating=false,abortCtrl=null;
+
+$input.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}
+});
+$input.addEventListener('input',()=>{
+  $input.style.height='auto';
+  $input.style.height=Math.min($input.scrollHeight,120)+'px';
+});
+
+function addMsg(role,text){
+  const d=document.createElement('div');
+  d.className='msg '+role;
+  d.textContent=text||'';
+  $msgs.appendChild(d);
+  $msgs.scrollTop=$msgs.scrollHeight;
+  return d;
+}
+function setStatus(t,c){$status.textContent=t;$status.style.color=c||'var(--green)';}
+
+async function fetchModels(){
+  const ep=$('endpoint').value;
+  setStatus('Loading...','var(--yellow)');
+  try{
+    const r=await fetch(ep+'/v1/models');
+    const j=await r.json();
+    const names=(j.data||[]).map(m=>m.id).sort();
+    $model.innerHTML='';
+    for(const n of names){
+      const o=document.createElement('option');
+      o.value=n; o.textContent=n;
+      $model.appendChild(o);
+    }
+    setStatus(names.length+' models','var(--green)');
+  }catch(e){
+    setStatus('Connection failed','var(--red)');
+    addMsg('error','Cannot reach '+ep+': '+e.message);
+  }
+}
+
+function clearChat(){
+  history=[];
+  $msgs.innerHTML='';
+  setStatus('-','var(--dim)');
+}
+
+async function send(){
+  if(generating){if(abortCtrl)abortCtrl.abort();return;}
+  const text=$input.value.trim();
+  if(!text)return;
+  $input.value='';$input.style.height='auto';
+  addMsg('user',text);
+  history.push({role:'user',content:text});
+  const ep=$('endpoint').value,model=$model.value||'';
+  generating=true;abortCtrl=new AbortController();
+  $sendBtn.textContent='Stop';$sendBtn.className='stop';
+  setStatus('Generating...','var(--yellow)');
+  const msgDiv=addMsg('assistant','');
+  let fullText='',tokenCount=0,firstTokenAt=null;
+  const startTime=Date.now();
+  try{
+    const res=await fetch(ep+'/v1/chat/completions',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({model,messages:history.map(m=>({role:m.role,content:m.content})),max_tokens:2048,stream:true}),
+      signal:abortCtrl.signal
+    });
+    if(!res.ok)throw new Error(res.status+': '+await res.text());
+    const reader=res.body.getReader(),decoder=new TextDecoder();
+    while(true){
+      const{done,value}=await reader.read();
+      if(done)break;
+      for(const line of decoder.decode(value,{stream:true}).split('\n')){
+        if(!line.startsWith('data: '))continue;
+        const data=line.slice(6);
+        if(data==='[DONE]')continue;
+        try{
+          const p=JSON.parse(data),c=p.choices?.[0]?.delta?.content;
+          if(c){if(!firstTokenAt)firstTokenAt=Date.now();tokenCount++;fullText+=c;msgDiv.textContent=fullText;$msgs.scrollTop=$msgs.scrollHeight;}
+        }catch{}
+      }
+    }
+    history.push({role:'assistant',content:fullText});
+    const elapsed=Date.now()-startTime,latency=firstTokenAt?firstTokenAt-startTime:0;
+    const genSec=firstTokenAt?(Date.now()-firstTokenAt)/1000:0;
+    const tps=genSec>0?(tokenCount/genSec).toFixed(1):'-';
+    const meta=document.createElement('div');meta.className='meta';
+    meta.textContent=tokenCount+' tokens | '+tps+' t/s | TTFT '+latency+'ms | total '+elapsed+'ms';
+    msgDiv.appendChild(meta);
+    setStatus(tps+' t/s | '+tokenCount+' tokens','var(--green)');
+  }catch(e){
+    if(e.name==='AbortError'){if(fullText)history.push({role:'assistant',content:fullText});setStatus('Stopped','var(--yellow)');}
+    else{addMsg('error',e.message);setStatus('Error','var(--red)');}
+  }
+  generating=false;abortCtrl=null;
+  $sendBtn.textContent='Send';$sendBtn.className='';$sendBtn.disabled=false;
+  $input.focus();
+}
+
+fetchModels();
+</script>
+</body>
+</html>

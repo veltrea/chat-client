@@ -1,0 +1,10 @@
+[package]
+name = "chat-client"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone OpenAI-compatible chat client for testing AI proxies"
+
+[dependencies]
+wry = "0.50"
+tao = "0.33"
+muda = "0.16"
